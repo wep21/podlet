@@ -16,7 +16,7 @@ use super::image_to_name;
 #[derive(Args, Default, Debug, Clone, PartialEq)]
 pub struct Container {
     #[command(flatten)]
-    quadlet_options: QuadletOptions,
+    pub quadlet_options: QuadletOptions,
 
     /// Converts to "PodmanArgs=ARGS"
     #[command(flatten)]

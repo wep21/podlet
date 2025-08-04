@@ -15,10 +15,62 @@ use compose_spec::{
     service::Command, Identifier, Network, Networks, Options, Resource, Service, Volumes,
 };
 use indexmap::IndexMap;
+use serde_yaml::Value;
 
-use crate::quadlet::{self, container::volume::Source, Globals};
+use crate::quadlet::{
+    self,
+    container::{volume::Source, Device as QuadletDevice},
+    Globals,
+};
 
 use super::{k8s, Build, Container, File, GlobalArgs, Unit};
+
+/// Extracts CDI devices from a [`serde_yaml::Value`], removing them from the given [`Value`].
+///
+/// A device is considered a CDI device if it does not contain a ':'.
+///
+/// # Errors
+///
+/// Returns an error if a CDI device is invalid.
+fn extract_cdi_devices(
+    compose: &mut Value,
+) -> color_eyre::Result<HashMap<Identifier, Vec<QuadletDevice>>> {
+    let mut cdi_devices = HashMap::new();
+
+    if let Some(services) = compose.get_mut("services").and_then(Value::as_mapping_mut) {
+        for (service_name, service_def) in services {
+            let service_name = service_name
+                .as_str()
+                .ok_or_else(|| eyre!("service name is not a string"))?;
+            if let Some(devices) = service_def.get_mut("devices").and_then(Value::as_sequence_mut) {
+                let mut remaining_devices = Vec::new();
+                let mut service_cdi_devices = Vec::new();
+
+                for device in devices.iter() {
+                    if let Some(device_str) = device.as_str() {
+                        if !device_str.contains(':') {
+                            let cdi_device = device_str.parse::<QuadletDevice>()?;
+                            service_cdi_devices.push(cdi_device);
+                        } else {
+                            remaining_devices.push(device.clone());
+                        }
+                    } else {
+                        remaining_devices.push(device.clone());
+                    }
+                }
+
+                if !service_cdi_devices.is_empty() {
+                    let service_name = service_name.parse()?;
+                    cdi_devices.insert(service_name, service_cdi_devices);
+                }
+
+                *devices = remaining_devices.into_iter().collect();
+            }
+        }
+    }
+
+    Ok(cdi_devices)
+}
 
 /// Converts a [`Command`] into a [`Vec<String>`], splitting the [`String`](Command::String) variant
 /// as a shell would.
@@ -97,7 +149,7 @@ impl Compose {
 
         let mut options = compose_spec::Compose::options();
         options.apply_merge(true);
-        let compose = read_from_file_or_stdin(compose_file.as_deref(), &options)
+        let (compose, cdi_devices) = read_from_file_or_stdin(compose_file.as_deref(), &options)
             .wrap_err("error reading compose file")?;
         compose
             .validate_all()
@@ -149,8 +201,16 @@ impl Compose {
                 "compose extensions are not supported"
             );
 
-            parts_try_into_files(services, networks, volumes, pod_name, unit, install)
-                .wrap_err("error converting compose file into Quadlet files")
+            parts_try_into_files(
+                services,
+                networks,
+                volumes,
+                pod_name,
+                unit,
+                install,
+                cdi_devices,
+            )
+            .wrap_err("error converting compose file into Quadlet files")
         }
     }
 }
@@ -173,15 +233,22 @@ impl Compose {
 fn read_from_file_or_stdin(
     path: Option<&Path>,
     options: &Options,
-) -> color_eyre::Result<compose_spec::Compose> {
-    let (compose_file, path) = if let Some(path) = path {
+) -> color_eyre::Result<(
+    compose_spec::Compose,
+    HashMap<Identifier, Vec<QuadletDevice>>,
+)> {
+    let (mut compose_yaml, path_display): (Value, _) = if let Some(path) = path {
         if path.as_os_str() == "-" {
             return read_from_stdin(options);
         }
         let compose_file = fs::File::open(path)
             .wrap_err("could not open provided compose file")
             .suggestion("make sure you have the proper permissions for the given file")?;
-        (compose_file, path)
+        (
+            serde_yaml::from_reader(compose_file)
+                .wrap_err_with(|| format!("File `{}` is not a valid yaml file", path.display()))?,
+            path.display().to_string(),
+        )
     } else {
         const FILE_NAMES: [&str; 4] = [
             "compose.yaml",
@@ -197,7 +264,12 @@ fn read_from_file_or_stdin(
         let mut result = None;
         for file_name in FILE_NAMES {
             if let Ok(compose_file) = fs::File::open(file_name) {
-                result = Some((compose_file, file_name.as_ref()));
+                result = Some((
+                    serde_yaml::from_reader(compose_file).wrap_err_with(|| {
+                        format!("File `{}` is not a valid yaml file", file_name)
+                    })?,
+                    file_name.to_string(),
+                ));
                 break;
             }
         }
@@ -209,9 +281,14 @@ fn read_from_file_or_stdin(
         )?
     };
 
-    options
-        .from_yaml_reader(compose_file)
-        .wrap_err_with(|| format!("File `{}` is not a valid compose file", path.display()))
+    let cdi_devices = extract_cdi_devices(&mut compose_yaml)?;
+
+    let compose_string = serde_yaml::to_string(&compose_yaml)?;
+    let compose = options
+        .from_yaml_reader(compose_string.as_bytes())
+        .wrap_err_with(|| format!("File `{}` is not a valid compose file", path_display))?;
+
+    Ok((compose, cdi_devices))
 }
 
 /// Read and deserialize [`compose_spec::Compose`] from stdin.
@@ -219,15 +296,28 @@ fn read_from_file_or_stdin(
 /// # Errors
 ///
 /// Returns an error if stdin is a terminal or there was an error deserializing.
-fn read_from_stdin(options: &Options) -> color_eyre::Result<compose_spec::Compose> {
+fn read_from_stdin(
+    options: &Options,
+) -> color_eyre::Result<(
+    compose_spec::Compose,
+    HashMap<Identifier, Vec<QuadletDevice>>,
+)> {
     let stdin = io::stdin();
     if stdin.is_terminal() {
         bail!("cannot read compose from stdin, stdin is a terminal");
     }
 
-    options
-        .from_yaml_reader(stdin)
-        .wrap_err("data from stdin is not a valid compose file")
+    let mut compose_yaml: Value =
+        serde_yaml::from_reader(stdin).wrap_err("data from stdin is not valid yaml")?;
+
+    let cdi_devices = extract_cdi_devices(&mut compose_yaml)?;
+
+    let compose_string = serde_yaml::to_string(&compose_yaml)?;
+    let compose = options
+        .from_yaml_reader(compose_string.as_bytes())
+        .wrap_err("data from stdin is not a valid compose file")?;
+
+    Ok((compose, cdi_devices))
 }
 
 /// Attempt to convert [`Service`]s, [`Networks`], and [`Volumes`] into [`File`]s.
@@ -243,6 +333,7 @@ fn parts_try_into_files(
     pod_name: Option<String>,
     unit: Option<Unit>,
     install: Option<quadlet::Install>,
+    cdi_devices: HashMap<Identifier, Vec<QuadletDevice>>,
 ) -> color_eyre::Result<Vec<File>> {
     // Get a map of volumes to whether the volume has options associated with it for use in
     // converting a service into a Quadlet file. Extra volume options must be specified in a
@@ -266,6 +357,7 @@ fn parts_try_into_files(
         &volume_has_options,
         pod_name.as_deref(),
         &mut pod_ports,
+        cdi_devices,
     )
     .chain(networks_try_into_quadlet_files(
         networks,
@@ -321,6 +413,7 @@ fn services_try_into_quadlet_files<'a>(
     volume_has_options: &'a HashMap<Identifier, bool>,
     pod_name: Option<&'a str>,
     pod_ports: &'a mut Vec<String>,
+    mut cdi_devices: HashMap<Identifier, Vec<QuadletDevice>>,
 ) -> impl Iterator<Item = color_eyre::Result<quadlet::File>> + 'a {
     services.into_iter().flat_map(move |(name, mut service)| {
         if service.image.is_some() && service.build.is_some() {
@@ -351,6 +444,8 @@ fn services_try_into_quadlet_files<'a>(
             return iter::once(result).chain(None);
         }
 
+        let service_cdi_devices = cdi_devices.remove(&name).unwrap_or_default();
+
         let container = service_try_into_quadlet_file(
             service,
             name,
@@ -359,6 +454,7 @@ fn services_try_into_quadlet_files<'a>(
             volume_has_options,
             pod_name,
             pod_ports,
+            service_cdi_devices,
         );
 
         iter::once(container).chain(build)
@@ -387,6 +483,7 @@ fn service_try_into_quadlet_file(
     volume_has_options: &HashMap<Identifier, bool>,
     pod_name: Option<&str>,
     pod_ports: &mut Vec<String>,
+    service_cdi_devices: Vec<QuadletDevice>,
 ) -> color_eyre::Result<quadlet::File> {
     // Add any service dependencies to the [Unit] section of the Quadlet file.
     let dependencies = mem::take(&mut service.depends_on).into_long();
@@ -410,9 +507,15 @@ fn service_try_into_quadlet_file(
 
     let restart = service.restart;
 
-    let mut container = Container::try_from(service)
-        .map(quadlet::Container::from)
+    let mut cli_container = Container::try_from(service)
         .wrap_err_with(|| format!("error converting service `{name}` into a Quadlet container"))?;
+
+    cli_container
+        .quadlet_options
+        .device
+        .extend(service_cdi_devices);
+
+    let mut container = quadlet::Container::from(cli_container);
 
     // For each named volume, check to see if it has any options set.
     // If it does, add `.volume` to the source to link this `.container` file to the generated
