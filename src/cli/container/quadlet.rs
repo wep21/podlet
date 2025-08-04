@@ -56,7 +56,7 @@ pub struct QuadletOptions {
     ///
     /// Can be specified multiple times
     #[arg(long, value_name = "HOST-DEVICE[:CONTAINER-DEVICE][:PERMISSIONS]")]
-    device: Vec<Device>,
+    pub device: Vec<Device>,
 
     /// Add an annotation to the container
     ///
